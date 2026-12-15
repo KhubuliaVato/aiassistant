@@ -28,6 +28,65 @@ def find_model(name):
     return os.path.join(target, name)
 
 
+YUNET_NAME = "face_detection_yunet_2023mar.onnx"
+YUNET_URL = ("https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/" + YUNET_NAME)
+
+
+class FaceFinder:
+    """Face detector that works on every OpenCV build.
+    OpenCV 4.x -> Haar cascade (as before). OpenCV 5.x has NO CascadeClassifier, so use YuNet
+    (the same model face_blur.py uses; downloaded once). If neither is available, detect() returns
+    [] and the caller falls back to a centred crop instead of crashing."""
+
+    def __init__(self):
+        self.haar = None
+        self.yunet = None
+        self._size = (320, 320)
+        if hasattr(cv2, "CascadeClassifier"):
+            try:
+                c = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+                if not c.empty():
+                    self.haar = c
+                    return
+            except Exception:
+                pass
+        try:
+            path = find_model(YUNET_NAME)
+            if not os.path.exists(path):
+                import urllib.request
+                print("[STATUS] სახის ამოცნობის მოდელის ჩამოტვირთვა (ერთჯერადი)...", flush=True)
+                tmp = path + ".part"
+                urllib.request.urlretrieve(YUNET_URL, tmp)
+                os.replace(tmp, path)
+            with open(path, "rb") as fh:
+                self._model = np.frombuffer(fh.read(), dtype=np.uint8)
+            self.yunet = cv2.FaceDetectorYN.create("onnx", self._model, np.empty(0, np.uint8),
+                                                   self._size, 0.6, 0.3, 5000)
+        except Exception as e:
+            print(f"[STATUS] სახის ამოცნობა მიუწვდომელია ({type(e).__name__}) — ცენტრირებული ჭრა.", flush=True)
+
+    def detect(self, img, min_face):
+        """img: BGR image. Returns [(x, y, w, h)] in this image's pixel coordinates."""
+        if self.haar is not None:
+            gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            return [tuple(int(v) for v in f) for f in
+                    self.haar.detectMultiScale(gray, 1.1, 5, minSize=(min_face, min_face))]
+        if self.yunet is not None:
+            if img.ndim == 2:
+                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            h, w = img.shape[:2]
+            if (w, h) != self._size:
+                self.yunet.setInputSize((w, h)); self._size = (w, h)
+            _, faces = self.yunet.detect(img)
+            out = []
+            if faces is not None:
+                for r in faces:
+                    if r[2] >= min_face and r[3] >= min_face:
+                        out.append((int(r[0]), int(r[1]), int(r[2]), int(r[3])))
+            return out
+        return []
+
+
 def find_ffmpeg():
     _e = _env_ffmpeg()
     if _e:
@@ -301,10 +360,9 @@ def process_video(input_path, speed_mode, output_path,
                 '-s',f'{out_width}x{height}','-r',str(fps),
                 '-i','-','-i',original_in,'-map','0:v','-map','1:a?',
                 '-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p',
-                '-c:a','aac','-b:a','192k',render_out]
+                '-c:a','aac','-b:a','192k']+(['-shortest'] if preview_sec>0 else [])+[render_out]
+    finder=FaceFinder()
     proc=subprocess.Popen(cmd_ffmpeg, stdin=subprocess.PIPE)
-    face_cascade=cv2.CascadeClassifier(
-        cv2.data.haarcascades+'haarcascade_frontalface_default.xml')
 
     current_x=(width-out_width)//2; desired_x=current_x; alpha=0.08; frame_count=0
     locked_cx=None; locked_area=None  # tracked subject's position + face size (original-res)
@@ -326,10 +384,9 @@ def process_video(input_path, speed_mode, output_path,
         if total_frames>0 and frame_count%15==0:
             print(f"[PROGRESS] {min(99,int(frame_count/total_frames*100))}", flush=True)
         if frame_count%frame_skip==0 or frame_count==1:
-            gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-            sg=cv2.resize(gray,(ai_w,int(height*sf))) if use_ds else gray
+            sg=cv2.resize(frame,(ai_w,int(height*sf))) if use_ds else frame
             min_face=max(30,int(ai_w*0.10))
-            faces=face_cascade.detectMultiScale(sg,1.1,5,minSize=(min_face,min_face))
+            faces=finder.detect(sg,min_face)
             if len(faces)>0:
                 # Convert every detected face to an (x-center, area) pair in
                 # original-resolution coordinates.
@@ -381,6 +438,15 @@ def process_video(input_path, speed_mode, output_path,
         try: os.remove(temp_mp4_path)
         except: pass
 
+    # Never leave an audio-only / empty file behind as if it were a result.
+    if frame_count==0 or proc.returncode not in (0,None):
+        print("[STATUS] ვიდეოს კადრები ვერ დამუშავდა", flush=True)
+        for pth in (render_out, output_path):
+            try:
+                if os.path.exists(pth): os.remove(pth)
+            except: pass
+        sys.exit(1)
+
     if use_overlay and os.path.exists(render_out):
         composite_overlays(ffmpeg_bin, render_out, output_path,
                            lt_name, lt_desc, tmpl_id, lt_duration, lt_overlay_path,
@@ -390,21 +456,20 @@ def process_video(input_path, speed_mode, output_path,
 # ═══════════════════════════════════════════════════════════════════════
 # FACE-CENTRED 9:16 PREVIEW (single frame, same detector as process_video)
 # ═══════════════════════════════════════════════════════════════════════
-_FACE_CASCADE = None
+_FINDER = None
 
 def _face_cx(img):
-    """x-centre (original resolution) of the largest face, or None. Same Haar cascade and
+    """x-centre (original resolution) of the largest face, or None. Same detector and
     the same relative minimum size as process_video's 'fast' mode."""
-    global _FACE_CASCADE
-    if _FACE_CASCADE is None:
-        _FACE_CASCADE = cv2.CascadeClassifier(cv2.data.haarcascades+'haarcascade_frontalface_default.xml')
+    global _FINDER
+    if _FINDER is None:
+        _FINDER = FaceFinder()
     h, w = img.shape[:2]
     ai_w = 400
     sf = ai_w/w
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    small = cv2.resize(gray, (ai_w, max(1, int(h*sf))))
+    small = cv2.resize(img, (ai_w, max(1, int(h*sf))))
     min_face = max(30, int(ai_w*0.10))
-    faces = _FACE_CASCADE.detectMultiScale(small, 1.1, 5, minSize=(min_face, min_face))
+    faces = _FINDER.detect(small, min_face)
     if len(faces) == 0: return None
     x, y, fw, fh = max(faces, key=lambda f: f[2]*f[3])
     return int((x + fw//2)/sf)

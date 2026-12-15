@@ -45,4 +45,4 @@ dotnet build AiAssistant.csproj -c Release
 
 ## ვერსია
 
-v1.2.0
+v1.2.1

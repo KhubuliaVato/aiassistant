@@ -1038,19 +1038,32 @@ $xml.LoadXml('<toast><visual><binding template=""ToastText02""><text id=""1"">{t
             var cmd = await Task.Run(() => ResolveYtDlp());
             if (cmd == null) return (false, "yt-dlp ვერ მოიძებნა — დააყენე: pip install yt-dlp");
 
-            ProcessStartInfo si;
-            if (cmd[0] == "python")
+            ProcessStartInfo PipSi()
             {
-                si = new ProcessStartInfo("python") { UseShellExecute = false, CreateNoWindow = true,
+                var s = new ProcessStartInfo("python") { UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardOutput = true, RedirectStandardError = true,
                     StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
-                foreach (var a in new[] { "-m", "pip", "install", "-U", "yt-dlp" }) si.ArgumentList.Add(a);
-            }
-            else
-            {
-                si = MakeYt("-U")!;
+                foreach (var a in new[] { "-m", "pip", "install", "-U", "yt-dlp" }) s.ArgumentList.Add(a);
+                return s;
             }
 
+            ProcessStartInfo si = cmd[0] == "python" ? PipSi() : MakeYt("-U")!;
+            bool isPip = cmd[0] == "python";
+
+            var res = await RunUpdateAsync(si, progress);
+            // pip-installed yt-dlp refuses "-U" ("You installed yt-dlp with pip ... Use that to update")
+            if (!res.Success && !isPip &&
+                (res.Message.Contains("pip", StringComparison.OrdinalIgnoreCase) ||
+                 res.Message.Contains("PyPi", StringComparison.OrdinalIgnoreCase)))
+            {
+                var pipRes = await RunUpdateAsync(PipSi(), progress);
+                if (pipRes.Success) return pipRes;
+            }
+            return res;
+        }
+
+        private static async Task<(bool Success, string Message)> RunUpdateAsync(ProcessStartInfo si, Action<string>? progress)
+        {
             return await Task.Run(() =>
             {
                 try
